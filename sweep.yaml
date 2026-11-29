@@ -7,7 +7,7 @@ parameters:
   project:               {value: MobileNetV2-compression}
   checkpoint:            {value: best_model.pt}
   group:                 {value: sweep-1}
-  mode:                  {values: [ptq, qat]}
+  mode:                  {values: [ptq]}
   weight_quant_bits:     {values: [2, 4, 6, 8]}
   activation_quant_bits: {values: [4, 8]}
   epochs:                {value: 5}
