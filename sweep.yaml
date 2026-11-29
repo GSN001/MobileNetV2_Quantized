@@ -1,0 +1,13 @@
+program: getFit.py
+method: grid
+metric:
+  name: quantized_acc
+  goal: maximize
+parameters:
+  project:               {value: MobileNetV2-compression}
+  checkpoint:            {value: best_model.pt}
+  group:                 {value: sweep-1}
+  mode:                  {values: [ptq, qat]}
+  weight_quant_bits:     {values: [2, 4, 6, 8]}
+  activation_quant_bits: {values: [4, 8]}
+  epochs:                {value: 5}
