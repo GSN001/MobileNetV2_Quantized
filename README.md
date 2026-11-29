@@ -1,103 +1,174 @@
-# MobileNetV2 — CIFAR-10 training and compression
+# MobileNet-v2 on CIFAR-10: Training and Post-Training Quantization
 
-Train an FP32 MobileNetV2, evaluate its accuracy, and compare post-training quantization (PTQ) and quantization-aware training (QAT) with packed weight storage.
+A MobileNet-v2 is trained from scratch on CIFAR-10, then compressed with a
+post-training quantization (PTQ) pipeline. Compression is measured on
+**in-memory size** (the bytes of the tensors the model holds), not on file size on disk.
 
-## Project structure
+Baseline (no compression): **93.01 % test top-1** (93.44 % validation), 8.663 MB in memory.
 
-| File | Responsibility |
+## Important notes
+
+**`qat_library.py` is a required import.**
+`getFit.py` imports `qat_library` at module level, so `qat_library.py` must be in the same
+directory for `getFit.py` to run at all, including in `--mode ptq`.
+
+**`getFit.py` is written to run both PTQ and QAT** through `--mode ptq` or `--mode qat`.
+
+- The PTQ path is the compression method submitted for evaluation. It lives entirely in
+  `ptq.py` and `quantize.py` and uses no compression library: quantization, dequantization,
+  bit-packing, packed layers and memory accounting are the only ones for submition.
+- The QAT path (`--mode qat`) is an extra experiment for comparison. `qat_library.py` is built on
+  PyTorch's `torch.ao.quantization.FakeQuantize` and `torch.fake_quantize_per_tensor_affine`,
+  so it is not part of the from-scratch method.
+- The W&B sweep (`sweep.yaml`) contains **PTQ runs only**. All reported results below are PTQ.
+
+`getFit.py` also imports `wandb` at the top, so `wandb` must be installed even when running
+with `--wandb_mode disabled`.
+
+## Repository layout
+
+| File | Purpose |
 |---|---|
-| `data.py` | CIFAR-10 download, fixed split, normalization and training augmentation (including Cutout). |
-| `model.py` | MobileNetV2 architecture adapted for CIFAR-10. |
-| `train.py` | FP32 training, SGD, cosine learning-rate schedule, validation-based checkpoint selection. |
-| `evaluate.py` | Shared loss/top-1 evaluation and standalone FP32 checkpoint evaluation. |
-| `ptq.py` | Weight quantization, ReLU6 activation calibration and fake quantization. |
-| `qat_library.py` | Weight fake quantization, activation STE hooks and QAT fine-tuning. |
-| `quantize.py` | Bit packing, packed layers, storage estimates and checkpoint loading. |
-| `getFit.py` | Main compression experiment: PTQ/QAT, packing, evaluation, reload verification and W&B logging. |
-| `sweep.yaml` | Grid of 16 compression experiments. |
-| `quantize_test_clean.ipynb` | Colab version of the same scripts. |
+| `data.py` | CIFAR-10 split (45k train / 5k val / 10k test), transforms, Cutout |
+| `model.py` | torchvision MobileNet-v2 adapted to 32x32 inputs (two strides changed from 2 to 1) |
+| `train.py` | Baseline training; saves the best-validation checkpoint |
+| `evaluate.py` | Loss and top-1 accuracy; CLI to evaluate a checkpoint |
+| `quantize.py` | Quantize/dequantize, bit packing, packed Conv/Linear layers, memory and activation accounting |
+| `ptq.py` | Activation calibration and standalone PTQ workflow |
+| `getFit.py` | One entry point: calibrate, quantize, pack, measure, evaluate, save, reload, log to W&B |
+| `qat_library.py` | QAT helpers imported by `getFit.py` (used only with `--mode qat`, see notes above) |
+| `sweep.yaml` | W&B grid sweep (PTQ) for the parallel coordinates chart |
+| `requirements.txt` | Python dependencies |
 
-## Environment and dependencies
+## Environment
 
-The original notebook was run in Google Colab with CUDA and W&B **0.28.1**, as recorded in its output. Python, PyTorch, torchvision, NumPy, CUDA and GPU model versions were not recorded. The following is a proposed pinned environment, not a verified reconstruction of the original runtime: Python 3.11, PyTorch 2.6.0, torchvision 0.21.0, NumPy 2.2.6 and W&B 0.28.1. GPU training is recommended; the scripts automatically fall back to CPU. The pins have not been installation-tested here.
+Developed and run on Google Colab (Python 3.13, CUDA GPU).
 
-From the extracted project directory, on Linux/macOS (or WSL):
-
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip check
+```
+pip install -r requirements.txt
 ```
 
-On Windows PowerShell, use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` instead of the first two commands. Use a PyTorch build suitable for your GPU/driver; for CUDA 12.4 on supported Linux/Windows systems, install the paired packages first with `python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124`, then install requirements.
 
-Record the actual environment before running:
+Log in to Weights & Biases once (`wandb login`), or use `--wandb_mode disabled` to skip logging.
 
-```bash
-python --version
-python -m pip freeze > environment.lock.txt
-python -c "import torch, torchvision, numpy, wandb; print(torch.__version__, torchvision.__version__, numpy.__version__, wandb.__version__); print('CUDA:', torch.version.cuda, 'cuDNN:', torch.backends.cudnn.version()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+## Seeds and determinism
+
+- Seed **42** for training (`train.py --seed`), for the compression runs (`getFit.py --seed`), and
+  for the train/validation split (`split_seed=42` in `data.py`).
+- Python, NumPy and PyTorch RNGs are seeded; cuDNN is set to deterministic mode with benchmarking off.
+- Bitwise-identical results across different GPUs or library versions are not guaranteed.
+
+## Reproducing the results
+
+### 1. Train the baseline
+
+```
+python train.py --do 0.2 --epochs 50 --lr 0.1 --batch_size 128 --save_path best_model.pt
 ```
 
-### Google Colab
+- The checkpoint with the best validation accuracy is kept. The test set is used once at the end.
+- About 47 s per epoch on a Colab GPU.
 
-Upload this entire folder (including requirements.txt) to Google Drive as `MyDrive/MobileNetV2`. Select a GPU runtime, then mount Drive and change directory:
+### 2. Evaluate the checkpoint
 
-```python
-from google.colab import drive
-drive.mount('/content/drive')
-%cd /content/drive/MyDrive/MobileNetV2
+```
+python evaluate.py --checkpoint best_model.pt
 ```
 
-Run the commands below in notebook cells with `!` before shell commands. To preserve the preinstalled Colab PyTorch stack, install only `!pip install wandb==0.28.1` if required and record actual versions; this is an alternative to the proposed pinned environment. The cleaned notebook uses the full requirements file; restart the runtime after changing packages if necessary. Run the module-writing cells only if you want to regenerate the scripts.
+Prints validation and test loss and top-1 accuracy (expected: 93.44 % validation, 93.01 % test).
 
-## Seed configuration
+### 3. Run one compression configuration
 
-- Training and the main compression entry point default to `--seed 42`. They seed Python random, NumPy, PyTorch CPU and CUDA generators and set cuDNN deterministic=True and benchmark=False.
-- The data split independently uses `split_seed=42`: 45,000 training, 5,000 validation, 10,000 test images. Changing `--seed` does not change this split.
-- Training batches use random crop, horizontal flip and Cutout; validation and test do not use random augmentation.
-- Keep worker count (2), versions and hardware consistent. Seeds improve reproducibility but do not guarantee identical CPU/GPU or cross-version results. Standalone PTQ/QAT helper scripts do not expose the same seeding controls; use getFit.py for reported compression runs.
-
-## 1. Train the FP32 model
-
-```bash
-python train.py --do 0.2 --epochs 50 --lr 0.1 --batch_size 128 --momentum 0.9 --weight_decay 0.0005 --seed 42 --num_workers 2 --save_path best_model.pt
+```
+python getFit.py --mode ptq --weight_bits 4 --activation_bits 8
+python getFit.py --mode ptq --bits 8                       # same width for weights and activations
+python getFit.py --mode ptq --weight_quant_bits 8 --activation_quant_bits 8   # alias flags
+python getFit.py --mode ptq --weight_bits 4 --activation_bits 8 --wandb_mode disabled
 ```
 
-CIFAR-10 is downloaded into `./data`. The best validation checkpoint is saved to `best_model.pt`. Training uses SGD with Nesterov momentum and cosine annealing. Baseline training prints metrics to the console; W&B logging was disabled in the original training script and remains disabled.
+Weight bits must be 2 to 8. Each run writes `<mode>_w<W>_a<A>_packed.pt`, reloads it, and
+re-evaluates it to check that the saved file reproduces the accuracy.
 
-## 2. Evaluate the baseline
+Optional QAT comparison (not part of the sweep, uses `qat_library.py`):
 
-```bash
-python evaluate.py --checkpoint best_model.pt --data_dir ./data
+```
+python getFit.py --mode qat --weight_bits 4 --activation_bits 8 --epochs 5 --lr 0.001
 ```
 
-Reports validation and test loss and top-1 accuracy. The architecture's dropout is read from the saved configuration.
+A standalone PTQ script that does not pack or log is also available:
 
-## 3. Compress and evaluate
-
-```bash
-wandb login
-python getFit.py --mode ptq --checkpoint best_model.pt --weight_bits 4 --activation_bits 8 --calibration_batches 10 --seed 42 --num_workers 2
-python getFit.py --mode qat --checkpoint best_model.pt --weight_bits 4 --activation_bits 8 --epochs 5 --lr 0.001 --weight_decay 0.0005 --calibration_batches 10 --seed 42 --num_workers 2
+```
+python ptq.py --weight_bits 4 --activation_bits 8 --output ptq_model.pt
 ```
 
-Use `--wandb_mode offline` or `--wandb_mode disabled` for individual runs without online logging. PTQ calibrates on the validation loader; ten batches are requested, but only five batches of 1,000 validation images exist. QAT fine-tunes using SGD and restores the best validation epoch. Outputs are `ptq_w4_a8_packed.pt` and `qat_w4_a8_packed.pt`. By default the saved packed checkpoint is reloaded and evaluated automatically.
+### 4. Run the sweep (W&B parallel coordinates chart)
 
-### Full grid sweep
-
-```bash
-wandb sweep --project MobileNetV2-compression sweep.yaml
+```
+wandb sweep sweep.yaml
+wandb agent <entity>/<project>/<sweep_id>
 ```
 
-Copy and execute the exact `wandb agent ENTITY/MobileNetV2-compression/SWEEP_ID` command printed by W&B. The entity and ID are generated for your account; do not reuse an old sweep ID. The grid contains PTQ/QAT × weights 2/4/6/8 bits × activations 4/8 bits (16 runs); QAT uses five epochs and the default seed 42.
+`sweep.yaml` runs 8 PTQ configurations: weight bits {2, 4, 6, 8} x activation bits {4, 8}.
+In the W&B project, add a **Parallel Coordinates** panel with the columns
+`activation_quant_bits`, `weight_quant_bits`, `compression_ratio`, `model_size_mb` and
+`quantized_acc`.
 
-## Metrics and limitations
+## Method
 
-W&B logs FP32 and quantized accuracy, accuracy drop, model/weight/activation compression ratios, tensor storage sizes, checkpoint file size and packed reload accuracy. Weights are genuinely packed into uint8 buffers but unpacked to FP32 for computation. Activation quantization is simulated in FP32; its reported compressed size is an estimate, not measured GPU peak memory. Do not interpret these results as native integer inference speedup. The test set is used for reporting and not checkpoint selection; avoid selecting sweep hyperparameters by test accuracy when making an unbiased final evaluation (the original sweep metric is preserved).
+**Weights** are quantized with symmetric, signed, per-tensor quantization:
+`scale = max|w| / (2^(b-1) - 1)`, values rounded and clipped to `[-qmax, qmax]`. The integers are
+shifted to unsigned and **bit-packed into a `uint8` tensor**, so any width from 2 to 8 bits
+takes exactly `ceil(n * b / 8)` bytes. `PackedConv2d` and `PackedLinear` keep only the packed
+integers and one FP32 scale; the FP32 weight of a single layer is rebuilt inside `forward()` and
+freed afterwards.
 
-## Cleanup and validation
+**Activations** are quantized with asymmetric, per-layer, static quantization on every ReLU6
+output (35 layers). Min and max are collected on the validation split (calibration never uses
+the test set). `scale = (max - min) / (2^b - 1)` and `zero_point = round(-min / scale)` are fixed
+before evaluation, and a forward hook quantizes then dequantizes each output.
+The default `--calibration_batches 10` covers the whole 5,000-image validation split, because
+it holds only five batches of 1,000.
 
-The training and quantization algorithms, experiment settings, sweep grid and original module boundaries are retained. Fixed the undefined dropout argument in evaluate.py, removed obsolete comments and duplicate/unused model imports, corrected the training documentation, ensured a zero-accuracy first epoch can still save a checkpoint, and printed the already-computed final test accuracy. Removed the old personal sweep ID and stale outputs from the notebook copy. Legacy training W&B CLI options remain accepted for compatibility but are inactive. Original uploaded notebook is unchanged. Python syntax was checked; full training, dependency installation and CUDA execution were not performed. No original checkpoint or dataset was supplied.
+**Compressed:** all 52 Conv2d layers and the Linear classifier (53 layers, no exceptions).
+**Kept in FP32:** BatchNorm parameters and statistics (not folded), biases, the input image,
+BatchNorm outputs without a following ReLU6, residual sums and the logits.
+
+## Size accounting
+
+All sizes use 1 MB = 1024 x 1024 bytes and count the bytes of every parameter and buffer.
+
+| Overhead | Bytes | Notes |
+|---|---|---|
+| Weight scales | 212 | 53 layers x 4 B (FP32) |
+| Activation scale + zero point | 280 | 35 ReLU6 layers x 8 B |
+| FP32 BatchNorm, biases, counters | 273,352 | not quantized; about 20 % of the model at 4-bit weights |
+
+**Activation memory** is measured with forward hooks on one image (batch size 1). The sizes of
+all stored layer outputs are summed (a total footprint, not peak simultaneous memory). ReLU6
+outputs are counted at the activation bit-width; the unquantized tensors listed above are
+counted at FP32; 8 bytes of metadata are added per quantized layer.
+
+## Results (PTQ, test top-1)
+
+FP32 baseline: 93.01 %, 8.663 MB.
+
+| Weight bits | Activation bits | Accuracy (%) | Size (MB) | Model CR | Weight CR | Activation CR |
+|---|---|---|---|---|---|---|
+| 2 | 4 | 10.00 | 0.786 | 11.02x | 15.99x | 4.32x |
+| 4 | 4 | 61.38 | 1.311 | 6.61x | 8.00x | 4.32x |
+| 6 | 4 | 70.59 | 1.837 | 4.72x | 5.33x | 4.32x |
+| 8 | 4 | 70.79 | 2.362 | 3.67x | 4.00x | 4.32x |
+| 2 | 8 | 10.00 | 0.786 | 11.02x | 15.99x | 2.93x |
+| 4 | 8 | 89.14 | 1.311 | 6.61x | 8.00x | 2.93x |
+| 6 | 8 | 92.68 | 1.837 | 4.72x | 5.33x | 2.93x |
+| 8 | 8 | 92.81 | 2.362 | 3.67x | 4.00x | 2.93x |
+
+## Limitations
+
+- Weight storage is physically packed, but activation compression is accounted analytically:
+  at run time the activations are still FP32 tensors passed through quantize/dequantize hooks.
+- During inference one layer's weight is temporarily dequantized to FP32 (largest layer: the final
+  1x1 convolution, about 1.56 MB). This transient is not part of the at-rest model size and is
+  logged separately as `largest_layer_dequant_temp_mb`.
+- 2-bit weights collapse to chance accuracy: with `qmax = 1` only the levels {-s, 0, +s} exist.
+- 4-bit activations lose accuracy mainly because min/max calibration lets outliers set the range.
